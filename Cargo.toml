@@ -3,6 +3,8 @@ name = "rukh-engine"
 version = "0.1.0"
 edition = "2021"
 description = "Rukh Engine - Standalone UCI chess engine (Rukh Pro + Rukh Lite) in Rust"
+license = "MIT"
+repository = "https://github.com/Pqyne/rukh-engine"
 
 [dependencies]
 shakmaty = "0.27"

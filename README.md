@@ -12,3 +12,6 @@ Standalone UCI chess engine written in Rust (`Rukh Pro` + `Rukh Lite`), built on
 cargo build --release
 ./target/release/rukh-engine
 ```
+
+## License
+This project is licensed under the [MIT License](LICENSE).
