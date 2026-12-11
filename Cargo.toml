@@ -1,0 +1,13 @@
+[package]
+name = "rukh-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Rukh Engine - Standalone UCI chess engine (Rukh Pro + Rukh Lite) in Rust"
+
+[dependencies]
+shakmaty = "0.27"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
