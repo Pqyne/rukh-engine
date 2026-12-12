@@ -7,10 +7,10 @@ Standalone UCI chess engine written in Rust (`Rukh Pro` + `Rukh Lite`), built on
 - **Rukh Lite**: Fast single-threaded engine with PeSTO evaluation.
 - Full **UCI** protocol support (`uci`, `isready`, `setoption name Threads/Hash`, `position startpos/fen moves ...`, `go depth/movetime/nodes/infinite`, `stop`, `quit`).
 
-## Build & Run
+## Download & Run
+Download `rukh-engine.exe` from the [Releases](https://github.com/Pqyne/rukh-engine/releases/latest) page and run it in any UCI-compatible chess GUI or terminal:
 ```bash
-cargo build --release
-./target/release/rukh-engine
+rukh-engine.exe
 ```
 
 ## License
