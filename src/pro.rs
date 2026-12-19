@@ -389,10 +389,26 @@ fn eval_fast(b: &FastBoard, pawn_tt: &mut [PawnTtEntry]) -> i32 {
     let mut phase = 0i32;
     let occ = Bitboard(b.occupied());
 
+    // King squares and attack zones for king safety
+    let king_sq = [
+        (b.by_color[0] & b.by_role[5]).trailing_zeros().min(63) as usize,
+        (b.by_color[1] & b.by_role[5]).trailing_zeros().min(63) as usize,
+    ];
+    let king_zone = [
+        attacks::king_attacks(Square::new(king_sq[0] as u32)).0 | (1u64 << king_sq[0]),
+        attacks::king_attacks(Square::new(king_sq[1] as u32)).0 | (1u64 << king_sq[1]),
+    ];
+    let mut atk_count = [0i32; 2];
+    let mut atk_weight = [0i32; 2];
+
     for color in 0..2 {
         let ours = b.by_color[color];
+        let opp = color ^ 1;
+        let opp_zone = king_zone[opp];
         let our_pawns = ours & b.by_role[0];
-        let their_pawns = b.by_color[color ^ 1] & b.by_role[0];
+        let their_pawns = b.by_color[opp] & b.by_role[0];
+        let sq_color_pawns_mask = !our_pawns;
+
         for role in 0..6 {
             let mut bb = ours & b.by_role[role];
             while bb != 0 {
@@ -404,14 +420,49 @@ fn eval_fast(b: &FastBoard, pawn_tt: &mut [PawnTtEntry]) -> i32 {
                 phase += PHASE_INC[role];
 
                 if role == 1 {
-                    let mob = (attacks::knight_attacks(Square::new(s as u32)).0 & !ours).count_ones() as i32;
-                    mg[color] += mob * 3;
-                    eg[color] += mob * 3;
+                    let atk = attacks::knight_attacks(Square::new(s as u32)).0;
+                    let mob = (atk & !ours).count_ones() as i32;
+                    mg[color] += (mob - 4) * 4;
+                    eg[color] += (mob - 4) * 4;
+                    if (atk & opp_zone) != 0 {
+                        atk_count[color] += 1;
+                        atk_weight[color] += 2;
+                    }
+                    // Knight outpost bonus
+                    let r = s >> 3;
+                    let f = s & 7;
+                    let is_outpost_rank = if color == 0 { (3..=5).contains(&r) } else { (2..=4).contains(&r) };
+                    if is_outpost_rank {
+                        let pawn_support = if color == 0 {
+                            (r > 0 && f > 0 && (our_pawns & (1u64 << ((r - 1) * 8 + f - 1))) != 0)
+                                || (r > 0 && f < 7 && (our_pawns & (1u64 << ((r - 1) * 8 + f + 1))) != 0)
+                        } else {
+                            (r < 7 && f > 0 && (our_pawns & (1u64 << ((r + 1) * 8 + f - 1))) != 0)
+                                || (r < 7 && f < 7 && (our_pawns & (1u64 << ((r + 1) * 8 + f + 1))) != 0)
+                        };
+                        if pawn_support {
+                            mg[color] += 18;
+                            eg[color] += 10;
+                        }
+                    }
                 } else if role == 2 {
-                    let mob = (attacks::bishop_attacks(Square::new(s as u32), occ).0 & !ours).count_ones() as i32;
-                    mg[color] += mob * 3;
-                    eg[color] += mob * 3;
+                    let atk = attacks::bishop_attacks(Square::new(s as u32), occ).0;
+                    let mob = (atk & !ours).count_ones() as i32;
+                    mg[color] += (mob - 6) * 4;
+                    eg[color] += (mob - 6) * 4;
+                    if (atk & opp_zone) != 0 {
+                        atk_count[color] += 1;
+                        atk_weight[color] += 2;
+                    }
                 } else if role == 3 {
+                    let atk = attacks::rook_attacks(Square::new(s as u32), occ).0;
+                    let mob = (atk & !ours & sq_color_pawns_mask).count_ones() as i32;
+                    mg[color] += (mob - 7) * 2;
+                    eg[color] += (mob - 7) * 3;
+                    if (atk & opp_zone) != 0 {
+                        atk_count[color] += 1;
+                        atk_weight[color] += 3;
+                    }
                     let f = s & 7;
                     let fm = file_bb(f);
                     if (fm & our_pawns) == 0 {
@@ -428,12 +479,49 @@ fn eval_fast(b: &FastBoard, pawn_tt: &mut [PawnTtEntry]) -> i32 {
                         mg[color] += 18;
                         eg[color] += 20;
                     }
+                } else if role == 4 {
+                    let atk = attacks::queen_attacks(Square::new(s as u32), occ).0;
+                    let mob = (atk & !ours).count_ones() as i32;
+                    mg[color] += (mob - 14) * 1;
+                    eg[color] += (mob - 14) * 2;
+                    if (atk & opp_zone) != 0 {
+                        atk_count[color] += 1;
+                        atk_weight[color] += 5;
+                    }
                 }
             }
         }
         if (ours & b.by_role[2]).count_ones() >= 2 {
             mg[color] += 30;
             eg[color] += 50;
+        }
+        // Simple king pawn shield (mg only)
+        let ks = king_sq[color];
+        let kf = ks & 7;
+        let kr = ks >> 3;
+        let shield_rank = if color == 0 {
+            if kr == 0 { Some(1) } else { None }
+        } else if kr == 7 {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(sr) = shield_rank {
+            let f_lo = kf.saturating_sub(1);
+            let f_hi = (kf + 1).min(7);
+            for f in f_lo..=f_hi {
+                if (our_pawns & (1u64 << (sr * 8 + f))) != 0 {
+                    mg[color] += 14;
+                }
+            }
+        }
+    }
+
+    // Apply king attack zone danger (mg weighted)
+    for color in 0..2 {
+        if atk_count[color] >= 2 {
+            let danger = (atk_weight[color] * atk_count[color] * 3).min(250);
+            mg[color] += danger;
         }
     }
 
