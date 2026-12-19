@@ -89,7 +89,7 @@ fn main() {
         let mut parts = cmd.split_whitespace();
         match parts.next().unwrap_or("") {
             "uci" => {
-                println!("id name Rukh Pro 1.1");
+                println!("id name Rukh Pro 1.2");
                 println!("id author Pqyne");
                 println!("option name Threads type spin default {threads} min 1 max 16");
                 println!("option name Hash type spin default {hash_mb} min 8 max 1024");
