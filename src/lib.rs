@@ -26,6 +26,7 @@ impl Score {
 pub struct Limits {
     pub depth: Option<u32>,
     pub movetime_ms: Option<u64>,
+    pub soft_movetime_ms: Option<u64>,
     pub nodes: Option<u64>,
     pub infinite: bool,
 }

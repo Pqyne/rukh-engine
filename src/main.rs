@@ -1,20 +1,81 @@
 //! Standalone UCI server for Rukh Engine (Rukh Pro + Rukh Lite).
 
-use rukh_engine::pro::ProEngine;
+use rukh_engine::pro::{ProEngine, SharedTt};
 use rukh_engine::{hash_position, Analyzer, Limits, SearchInfo};
 use shakmaty::fen::Fen;
 use shakmaty::uci::UciMove;
-use shakmaty::{CastlingMode, Chess, Position};
+use shakmaty::{CastlingMode, Chess, Color, Position};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
+
+fn run_bench(depth: u32, threads: usize, hash_mb: usize) {
+    let fens = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r2q1rk1/ppp2ppp/2np1n2/2b1p1B1/2B1P1b1/2NP1N2/PPP2PPP/R2Q1RK1 w - - 4 8",
+    ];
+    let mut eng = ProEngine::new(threads, hash_mb);
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        depth: Some(depth),
+        ..Default::default()
+    };
+    let mut total_nodes = 0u64;
+    let start = Instant::now();
+    for (i, fen_str) in fens.iter().enumerate() {
+        let pos: Chess = Fen::from_ascii(fen_str.as_bytes())
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let mut last_nodes = 0u64;
+        let _ = eng.analyze(&pos, &[], &limits, 1, &stop, &mut |info| {
+            last_nodes = info.nodes;
+        });
+        total_nodes += last_nodes;
+        println!("pos {}: {} nodes", i + 1, last_nodes);
+    }
+    let elapsed = start.elapsed().as_secs_f64().max(0.0001);
+    let nps = (total_nodes as f64 / elapsed) as u64;
+    println!("===========================");
+    println!("Total time (s): {elapsed:.3}");
+    println!("Nodes searched: {total_nodes}");
+    println!("Nodes/second  : {nps}");
+}
+
+fn compute_time_budget(
+    time_left: u64,
+    inc: u64,
+    movestogo: Option<u64>,
+) -> (u64, u64) {
+    let overhead = 30u64;
+    let safe_time = time_left.saturating_sub(overhead).max(10);
+    let moves = movestogo.unwrap_or(28).clamp(5, 60);
+    let base = safe_time / moves + (inc * 3) / 4;
+    let soft = base.clamp(15, (safe_time / 2).max(15));
+    let hard = (base * 3).clamp(soft, (safe_time * 8 / 10).max(soft));
+    (soft, hard)
+}
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("bench") {
+        let depth = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
+        let threads = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+        run_bench(depth, threads, 64);
+        return;
+    }
+
     let stdin = io::stdin();
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
     let mut hash_mb = 64usize;
     let mut multipv = 1usize;
-    let mut engine = ProEngine::new(threads, hash_mb);
+    let mut shared_tt = Arc::new(SharedTt::new(hash_mb));
     let mut pos = Chess::default();
     let mut history: Vec<u64> = Vec::new();
     let mut stop_flag = Arc::new(AtomicBool::new(false));
@@ -28,7 +89,7 @@ fn main() {
         let mut parts = cmd.split_whitespace();
         match parts.next().unwrap_or("") {
             "uci" => {
-                println!("id name Rukh Pro 1.0");
+                println!("id name Rukh Pro 1.1");
                 println!("id author Pqyne");
                 println!("option name Threads type spin default {threads} min 1 max 16");
                 println!("option name Hash type spin default {hash_mb} min 8 max 1024");
@@ -36,24 +97,35 @@ fn main() {
                 println!("uciok");
             }
             "isready" => println!("readyok"),
+            "bench" => {
+                let depth = parts.next().and_then(|v| v.parse().ok()).unwrap_or(8);
+                run_bench(depth, threads, hash_mb);
+            }
             "ucinewgame" => {
+                stop_flag.store(true, Ordering::Relaxed);
+                if let Some(h) = search_handle.take() {
+                    let _ = h.join();
+                }
+                shared_tt.clear();
                 pos = Chess::default();
                 history.clear();
             }
             "setoption" => {
                 let tokens: Vec<&str> = parts.collect();
-                if let (Some(ni), Some(vi)) = (tokens.iter().position(|&t| t == "name"), tokens.iter().position(|&t| t == "value")) {
+                if let (Some(ni), Some(vi)) = (
+                    tokens.iter().position(|&t| t == "name"),
+                    tokens.iter().position(|&t| t == "value"),
+                ) {
                     let name = tokens[ni + 1..vi].join(" ").to_lowercase();
                     if let Some(val) = tokens.get(vi + 1) {
                         if name == "threads" {
                             if let Ok(t) = val.parse::<usize>() {
                                 threads = t.clamp(1, 16);
-                                engine = ProEngine::new(threads, hash_mb);
                             }
                         } else if name == "hash" {
                             if let Ok(h) = val.parse::<usize>() {
                                 hash_mb = h.clamp(8, 1024);
-                                engine = ProEngine::new(threads, hash_mb);
+                                shared_tt = Arc::new(SharedTt::new(hash_mb));
                             }
                         } else if name == "multipv" {
                             if let Ok(m) = val.parse::<usize>() {
@@ -100,6 +172,11 @@ fn main() {
                     let _ = h.join();
                 }
                 let mut limits = Limits::default();
+                let mut wtime: Option<u64> = None;
+                let mut btime: Option<u64> = None;
+                let mut winc: u64 = 0;
+                let mut binc: u64 = 0;
+                let mut movestogo: Option<u64> = None;
                 let toks: Vec<&str> = parts.collect();
                 let mut i = 0;
                 while i < toks.len() {
@@ -116,6 +193,26 @@ fn main() {
                             limits.nodes = toks.get(i + 1).and_then(|v| v.parse().ok());
                             i += 2;
                         }
+                        "wtime" => {
+                            wtime = toks.get(i + 1).and_then(|v| v.parse().ok());
+                            i += 2;
+                        }
+                        "btime" => {
+                            btime = toks.get(i + 1).and_then(|v| v.parse().ok());
+                            i += 2;
+                        }
+                        "winc" => {
+                            winc = toks.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            i += 2;
+                        }
+                        "binc" => {
+                            binc = toks.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                            i += 2;
+                        }
+                        "movestogo" => {
+                            movestogo = toks.get(i + 1).and_then(|v| v.parse().ok());
+                            i += 2;
+                        }
                         "infinite" => {
                             limits.infinite = true;
                             i += 1;
@@ -123,11 +220,23 @@ fn main() {
                         _ => i += 1,
                     }
                 }
+                if !limits.infinite && limits.movetime_ms.is_none() {
+                    let (t_left, inc) = if pos.turn() == Color::White {
+                        (wtime, winc)
+                    } else {
+                        (btime, binc)
+                    };
+                    if let Some(t) = t_left {
+                        let (soft, hard) = compute_time_budget(t, inc, movestogo);
+                        limits.soft_movetime_ms = Some(soft);
+                        limits.movetime_ms = Some(hard);
+                    }
+                }
                 stop_flag = Arc::new(AtomicBool::new(false));
                 let sf = stop_flag.clone();
                 let p_clone = pos.clone();
                 let h_clone = history.clone();
-                let mut eng = ProEngine::new(threads, hash_mb);
+                let mut eng = ProEngine::from_shared(shared_tt.clone(), threads);
                 search_handle = Some(std::thread::spawn(move || {
                     let mut on_info = |info: &SearchInfo| {
                         let score_str = match info.score {
@@ -141,7 +250,13 @@ fn main() {
                             .collect();
                         println!(
                             "info depth {} multipv {} score {} nodes {} nps {} time {} pv {}",
-                            info.depth, info.multipv, score_str, info.nodes, info.nps, info.time_ms, pv_str.join(" ")
+                            info.depth,
+                            info.multipv,
+                            score_str,
+                            info.nodes,
+                            info.nps,
+                            info.time_ms,
+                            pv_str.join(" ")
                         );
                         let _ = io::stdout().flush();
                     };
@@ -173,5 +288,4 @@ fn main() {
         }
         let _ = io::stdout().flush();
     }
-    let _ = &mut engine;
 }
