@@ -600,7 +600,7 @@ impl Worker {
         let mut lmr = [[0u8; 64]; 64];
         for (d, row) in lmr.iter_mut().enumerate().skip(1) {
             for (m, cell) in row.iter_mut().enumerate().skip(1) {
-                let r = 0.78 + (d as f64).ln() * (m as f64).ln() / 2.0;
+                let r = 0.85 + (d as f64).ln() * (m as f64).ln() / 1.95;
                 *cell = r.max(0.0) as u8;
             }
         }
@@ -741,7 +741,7 @@ impl Worker {
             return self.eval(b);
         }
 
-        if !in_check {
+        let stand_pat = if !in_check {
             let stand = self.eval(b);
             if stand >= beta {
                 return stand;
@@ -749,7 +749,10 @@ impl Worker {
             if stand > alpha {
                 alpha = stand;
             }
-        }
+            stand
+        } else {
+            -INF
+        };
 
         let mut moves = [FastMove::default(); 256];
         let len = b.gen_moves(&mut moves, !in_check);
@@ -766,6 +769,14 @@ impl Worker {
         for i in 0..len {
             pick_best(&mut moves[..len], &mut scores[..len], i);
             let m = moves[i];
+            // Delta pruning for hopeless captures in qsearch
+            if !in_check && m.promo() == 0 && m.is_capture() {
+                let vic_i = if m.cap() < EMPTY { piece_role(m.cap()) as usize } else { 0 };
+                let cap_val = MG_VALUE[vic_i];
+                if stand_pat + cap_val + 200 < alpha {
+                    continue;
+                }
+            }
             let Some(undo) = b.make_move(m) else { continue };
             legal_any = true;
             let score = -self.qsearch(b, -beta, -alpha, ply + 1, stop);
