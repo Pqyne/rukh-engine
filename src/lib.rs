@@ -1,3 +1,4 @@
+pub mod board;
 pub mod eval;
 pub mod lite;
 pub mod pro;

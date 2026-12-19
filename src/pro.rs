@@ -1,24 +1,18 @@
-//! Rukh Pro 1.2: high-strength chess engine with:
+//! Rukh Pro 2.0: FastBoard zero-allocation engine core:
+//! - Internal Bitboards + Mailbox `FastBoard` with O(1) make/unmake
+//! - Incremental Zobrist hash & pawn hash (no full re-hash per node)
+//! - Zero heap allocation search: stack move arrays, partial selection sort, flat PV table
 //! - Lock-free SharedTt with generation (age) and depth-preferred replacement
 //! - Lazy SMP multi-threading with aggregated node counts
-//! - Zero-heap-allocation stack move picking (partial selection sort)
-//! - Pawn Hash Table (256 KB per worker) for fast pawn-structure caching
-//! - Pawn Correction History (adjusts static_eval from search residuals)
-//! - Aspiration Windows with dynamic widening
-//! - Improving flag, Razoring, Reverse Futility Pruning, Futility Pruning
-//! - ProbCut (reduced capture cutoff)
-//! - Null-Move Pruning with Verification Search at high depth
-//! - Singular Extensions + Multi-Cut (exclusion search)
-//! - Main-search & qsearch SEE pruning + Quiet History Pruning
+//! - Pawn Hash Table, Pawn Correction History, Aspiration Windows
+//! - Improving flag, Razoring, RFP, Futility, NMP + Verification, LMR, IIR
 //! - 1-ply & 2-ply Continuation History, Capture History, Countermove & Gravity History
-//! - Rich Eval: PeSTO, Mobility, King Attackers Zone, Pawn Shield, Outposts,
-//!   Rook on 7th, Connected/Doubled/Isolated pawns, Opposite-Colored Bishops scaling
 
-use super::eval::{eval_white, role_index, PIECE_VALUE};
+use super::board::{piece_role, FastBoard, FastMove, EMPTY};
+use super::eval::PIECE_VALUE;
 use super::lite::to_score;
-use super::see::see_square;
-use super::{hash_position, Analyzer, Limits, PvLine, Score, SearchInfo};
-use shakmaty::{Bitboard, Board, Chess, Color, File, Move, Position, Rank, Role, Square};
+use super::{Analyzer, Limits, PvLine, Score, SearchInfo};
+use shakmaty::{attacks, Bitboard, Chess, Move, Position, Square};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,23 +31,172 @@ const CORR_SIZE: usize = 16_384;
 const CORR_MAX: i32 = 1024;
 const PAWN_TT_SIZE: usize = 16_384;
 
+const MG_VALUE: [i32; 6] = [82, 337, 365, 477, 1025, 0];
+const EG_VALUE: [i32; 6] = [94, 281, 297, 512, 936, 0];
+const PHASE_INC: [i32; 6] = [0, 1, 1, 2, 4, 0];
+
+#[rustfmt::skip]
+const MG_PAWN: [i32; 64] = [
+      0,   0,   0,   0,   0,   0,  0,   0,
+     98, 134,  61,  95,  68, 126, 34, -11,
+     -6,   7,  26,  31,  65,  56, 25, -20,
+    -14,  13,   6,  21,  23,  12, 17, -23,
+    -27,  -2,  -5,  12,  17,   6, 10, -25,
+    -26,  -4,  -4, -10,   3,   3, 33, -12,
+    -35,  -1, -20, -23, -15,  24, 38, -22,
+      0,   0,   0,   0,   0,   0,  0,   0,
+];
+#[rustfmt::skip]
+const EG_PAWN: [i32; 64] = [
+      0,   0,   0,   0,   0,   0,   0,   0,
+    178, 173, 158, 134, 147, 132, 165, 187,
+     94, 100,  85,  67,  56,  53,  82,  84,
+     32,  24,  13,   5,  -2,   4,  17,  17,
+     13,   9,  -3,  -7,  -7,  -8,   3,  -1,
+      4,   7,  -6,   1,   0,  -5,  -1,  -8,
+     13,   8,   8,  10,  13,   0,   2,  -7,
+      0,   0,   0,   0,   0,   0,   0,   0,
+];
+#[rustfmt::skip]
+const MG_KNIGHT: [i32; 64] = [
+    -167, -89, -34, -49,  61, -97, -15, -107,
+     -73, -41,  72,  36,  23,  62,   7,  -17,
+     -47,  60,  37,  65,  84, 129,  73,   44,
+      -9,  17,  19,  53,  37,  69,  18,   22,
+     -13,   4,  16,  13,  28,  19,  21,   -8,
+     -23,  -9,  12,  10,  19,  17,  25,  -16,
+     -29, -53, -12,  -3,  -1,  18, -14,  -19,
+    -105, -21, -58, -33, -17, -28, -19,  -23,
+];
+#[rustfmt::skip]
+const EG_KNIGHT: [i32; 64] = [
+    -58, -38, -13, -28, -31, -27, -63, -99,
+    -25,  -8, -25,  -2,  -9, -25, -24, -52,
+    -24, -20,  10,   9,  -1,  -9, -19, -41,
+    -17,   3,  22,  22,  22,  11,   8, -18,
+    -18,  -6,  16,  25,  16,  17,   4, -18,
+    -23,  -3,  -1,  15,  10,  -3, -20, -22,
+    -42, -20, -10,  -5,  -2, -20, -23, -44,
+    -29, -51, -23, -15, -22, -18, -50, -64,
+];
+#[rustfmt::skip]
+const MG_BISHOP: [i32; 64] = [
+    -29,   4, -82, -37, -25, -42,   7,  -8,
+    -26,  16, -18, -13,  30,  59,  18, -47,
+    -16,  37,  43,  40,  35,  50,  37,  -2,
+     -4,   5,  19,  50,  37,  37,   7,  -2,
+     -6,  13,  13,  26,  34,  12,  10,   4,
+      0,  15,  15,  15,  14,  27,  18,  10,
+      4,  15,  16,   0,   7,  21,  33,   1,
+    -33,  -3, -14, -21, -13, -12, -39, -21,
+];
+#[rustfmt::skip]
+const EG_BISHOP: [i32; 64] = [
+    -14, -21, -11,  -8, -7,  -9, -17, -24,
+     -8,  -4,   7, -12, -3, -13,  -4, -14,
+      2,  -8,   0,  -1, -2,   6,   0,   4,
+     -3,   9,  12,   9, 14,  10,   3,   2,
+     -6,   3,  13,  19,  7,  10,  -3,  -9,
+    -12,  -3,   8,  10, 13,   3,  -7, -15,
+    -14, -18,  -7,  -1,  4,  -9, -15, -27,
+    -23,  -9, -23,  -5, -9, -16,  -5, -17,
+];
+#[rustfmt::skip]
+const MG_ROOK: [i32; 64] = [
+     32,  42,  32,  51, 63,  9,  31,  43,
+     27,  32,  58,  62, 80, 67,  26,  44,
+     -5,  19,  26,  36, 17, 45,  61,  16,
+    -24, -11,   7,  26, 24, 35,  -8, -20,
+    -36, -26, -12,  -1,  9, -7,   6, -23,
+    -45, -25, -16, -17,  3,  0,  -5, -33,
+    -44, -16, -20,  -9, -1, 11,  -6, -71,
+    -19, -13,   1,  17, 16,  7, -37, -26,
+];
+#[rustfmt::skip]
+const EG_ROOK: [i32; 64] = [
+    13, 10, 18, 15, 12,  12,   8,   5,
+    11, 13, 13, 11, -3,   3,   8,   3,
+     7,  7,  7,  5,  4,  -3,  -5,  -3,
+     4,  3, 13,  1,  2,   1,  -1,   2,
+     3,  5,  8,  4, -5,  -6,  -8, -11,
+    -4,  0, -5, -1, -7, -12,  -8, -16,
+    -6, -6,  0,  2, -9,  -9, -11,  -3,
+    -9,  2,  3, -1, -5, -13,   4, -20,
+];
+#[rustfmt::skip]
+const MG_QUEEN: [i32; 64] = [
+    -28,   0,  29,  12,  59,  44,  43,  45,
+    -24, -39,  -5,   1, -16,  57,  28,  54,
+    -13, -17,   7,   8,  29,  56,  47,  57,
+    -27, -27, -16, -16,  -1,  17,  -2,   1,
+     -9, -26,  -9, -10,  -2,  -4,   3,  -3,
+    -14,   2, -11,  -2,  -5,   2,  14,   5,
+    -35,  -8,  11,   2,   8,  15,  -3,   1,
+     -1, -18,  -9,  10, -15, -25, -31, -50,
+];
+#[rustfmt::skip]
+const EG_QUEEN: [i32; 64] = [
+     -9,  22,  22,  27,  27,  19,  10,  20,
+    -17,  20,  32,  41,  58,  25,  30,   0,
+    -20,   6,   9,  49,  47,  35,  19,   9,
+      3,  22,  24,  45,  57,  40,  57,  36,
+    -18,  28,  19,  47,  31,  34,  39,  23,
+    -16, -27,  15,   6,   9,  17,  10,   5,
+    -22, -23, -30, -16, -16, -23, -36, -32,
+    -33, -28, -22, -43,  -5, -32, -20, -41,
+];
+#[rustfmt::skip]
+const MG_KING: [i32; 64] = [
+    -65,  23,  16, -15, -56, -34,   2,  13,
+     29,  -1, -20,  -7,  -8,  -4, -38, -29,
+     -9,  24,   2, -16, -20,   6,  22, -22,
+    -17, -20, -12, -27, -30, -25, -14, -36,
+    -49,  -1, -27, -39, -46, -44, -33, -51,
+    -14, -14, -22, -46, -44, -30, -15, -27,
+      1,   7,  -8, -64, -43, -16,   9,   8,
+    -15,  36,  12, -54,   8, -28,  24,  14,
+];
+#[rustfmt::skip]
+const EG_KING: [i32; 64] = [
+    -74, -35, -18, -18, -11,  15,   4, -17,
+    -12,  17,  14,  17,  17,  38,  23,  11,
+     10,  17,  23,  15,  20,  45,  44,  13,
+     -8,  22,  24,  27,  26,  33,  26,   3,
+    -18,  -4,  21,  24,  27,  23,   9, -11,
+    -19,  -3,  11,  21,  23,  16,   7,  -9,
+    -27, -11,   4,  13,  14,   4,  -5, -17,
+    -53, -34, -21, -11, -28, -14, -24, -43,
+];
+
+const MG_TABLES: [&[i32; 64]; 6] = [&MG_PAWN, &MG_KNIGHT, &MG_BISHOP, &MG_ROOK, &MG_QUEEN, &MG_KING];
+const EG_TABLES: [&[i32; 64]; 6] = [&EG_PAWN, &EG_KNIGHT, &EG_BISHOP, &EG_ROOK, &EG_QUEEN, &EG_KING];
+const PASSED_MG: [i32; 8] = [0, 2, 5, 10, 20, 35, 60, 0];
+const PASSED_EG: [i32; 8] = [0, 10, 17, 25, 45, 75, 120, 0];
+
 #[inline]
-fn encode(m: &Move) -> u16 {
-    let from = m.from().map(|s| usize::from(s) as u16).unwrap_or(0);
-    let to = usize::from(m.to()) as u16;
-    let promo = m.promotion().map(|r| role_index(r) as u16).unwrap_or(7);
-    from | (to << 6) | (promo << 12)
+fn file_bb(f: usize) -> u64 {
+    0x0101_0101_0101_0101u64 << f
 }
 
 #[inline]
-fn pawn_hash(board: &Board) -> u64 {
-    let wp = board.by_color(Color::White) & board.pawns();
-    let bp = board.by_color(Color::Black) & board.pawns();
-    let mut h = wp.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ bp.0.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
+fn passed_mask(sq: usize, color: usize) -> u64 {
+    let f = sq & 7;
+    let r = sq >> 3;
+    let mut files = file_bb(f);
+    if f > 0 {
+        files |= file_bb(f - 1);
+    }
+    if f < 7 {
+        files |= file_bb(f + 1);
+    }
+    let ahead = if color == 0 {
+        if r >= 7 { 0 } else { !0u64 << (8 * (r + 1)) }
+    } else if r == 0 {
+        0
+    } else {
+        !0u64 >> (8 * (8 - r))
+    };
+    files & ahead
 }
 
 #[inline]
@@ -78,8 +221,6 @@ fn score_from_tt(score: i32, ply: usize) -> i32 {
     }
 }
 
-/// Lock-free atomic transposition table entry packed into 2 x u64 for Lazy SMP.
-/// `data` layout: mv:16 | score:16 (i16) | depth:8 (i8) | flag:8 | age:8 | pad:8
 struct AtomicTtEntry {
     key: AtomicU64,
     data: AtomicU64,
@@ -120,8 +261,7 @@ impl SharedTt {
 
     pub fn new_search(&self) {
         let g = self.generation.load(Ordering::Relaxed);
-        let next = g.wrapping_add(1).max(1);
-        self.generation.store(next, Ordering::Relaxed);
+        self.generation.store(g.wrapping_add(1).max(1), Ordering::Relaxed);
     }
 
     pub fn clear(&self) {
@@ -196,255 +336,138 @@ impl SharedTt {
 #[derive(Clone, Copy, Default)]
 struct PawnTtEntry {
     key: u64,
-    score: i32,
+    mg: i16,
+    eg: i16,
 }
 
-#[inline]
-fn file_bb(f: u32) -> Bitboard {
-    Bitboard(0x0101_0101_0101_0101u64 << f)
-}
-
-#[inline]
-fn king_zone(ksq: Square) -> Bitboard {
-    let kf = i32::from(u32::from(ksq.file()) as u8);
-    let kr = i32::from(u32::from(ksq.rank()) as u8);
-    let mut mask = 0u64;
-    for df in -1..=1 {
-        for dr in -1..=1 {
-            let f = kf + df;
-            let r = kr + dr;
-            if (0..8).contains(&f) && (0..8).contains(&r) {
-                mask |= 1u64 << (r * 8 + f);
+fn eval_pawns(b: &FastBoard) -> (i32, i32) {
+    let mut mg = 0i32;
+    let mut eg = 0i32;
+    for color in 0..2 {
+        let sign = if color == 0 { 1 } else { -1 };
+        let ours = b.by_color[color] & b.by_role[0];
+        let theirs = b.by_color[color ^ 1] & b.by_role[0];
+        let mut p = ours;
+        while p != 0 {
+            let sq = p.trailing_zeros() as usize;
+            p &= p - 1;
+            if (passed_mask(sq, color) & theirs) == 0 {
+                let rel = if color == 0 { sq >> 3 } else { 7 - (sq >> 3) };
+                mg += sign * PASSED_MG[rel];
+                eg += sign * PASSED_EG[rel];
             }
         }
-    }
-    Bitboard(mask)
-}
-
-#[inline]
-fn pawn_structure_score(board: &Board) -> i32 {
-    let mut score = 0i32;
-    let wp = board.by_color(Color::White) & board.pawns();
-    let bp = board.by_color(Color::Black) & board.pawns();
-
-    for (color, our_pawns) in [(Color::White, wp), (Color::Black, bp)] {
-        let sign = if color == Color::White { 1 } else { -1 };
-        let mut pen = 0i32;
-        let mut bonus = 0i32;
-
-        for f in 0..8u32 {
+        for f in 0..8 {
             let fm = file_bb(f);
-            let col_pawns = our_pawns & fm;
-            let cnt = col_pawns.count() as i32;
+            let cnt = (ours & fm).count_ones() as i32;
             if cnt > 1 {
-                pen += (cnt - 1) * 14;
+                mg -= sign * (cnt - 1) * 10;
+                eg -= sign * (cnt - 1) * 16;
             }
             if cnt > 0 {
                 let mut adj = 0u64;
                 if f > 0 {
-                    adj |= file_bb(f - 1).0;
+                    adj |= file_bb(f - 1);
                 }
                 if f < 7 {
-                    adj |= file_bb(f + 1).0;
+                    adj |= file_bb(f + 1);
                 }
-                if (our_pawns & Bitboard(adj)).is_empty() {
-                    pen += 13;
-                } else {
-                    // Connected pawns bonus (subtle, scales safely).
-                    for sq in col_pawns {
-                        let rel = u32::from(color.relative_rank(sq.rank())) as i32;
-                        if rel >= 2 && rel <= 5 {
-                            bonus += rel * 2;
-                        }
-                    }
+                if (ours & adj) == 0 {
+                    mg -= sign * 12;
+                    eg -= sign * 14;
                 }
             }
         }
-        score += sign * (bonus - pen);
     }
-    score
+    (mg, eg)
 }
 
-/// Fast non-cached part of evaluation: PeSTO + Mobility + King Safety + Outposts + Rook 7th + OCB scaling.
-fn evaluate_pro_inner(pos: &Chess, pawn_tt: &mut [PawnTtEntry], pkey: u64) -> i32 {
-    let board = pos.board();
-    let mut score = eval_white(board);
-
-    // 1. Cached pawn structure score.
-    let pidx = (pkey as usize) & (PAWN_TT_SIZE - 1);
-    let pscore = if pawn_tt[pidx].key == pkey && pkey != 0 {
-        pawn_tt[pidx].score
-    } else {
-        let s = pawn_structure_score(board);
-        pawn_tt[pidx] = PawnTtEntry { key: pkey, score: s };
-        s
-    };
-    score += pscore;
-
-    let white_king_zone = board.king_of(Color::White).map(king_zone).unwrap_or(Bitboard::EMPTY);
-    let black_king_zone = board.king_of(Color::Black).map(king_zone).unwrap_or(Bitboard::EMPTY);
-    let wp = board.by_color(Color::White) & board.pawns();
-    let bp = board.by_color(Color::Black) & board.pawns();
-
-    for color in [Color::White, Color::Black] {
-        let sign = if color == Color::White { 1 } else { -1 };
-        let ours = board.by_color(color);
-        let our_pawns = if color == Color::White { wp } else { bp };
-        let their_pawns = if color == Color::White { bp } else { wp };
-        let enemy_kzone = if color == Color::White {
-            black_king_zone
-        } else {
-            white_king_zone
-        };
-        let opp_has_queen = (board.by_color(color.other()) & board.queens()).any();
-        let seventh = if color == Color::White { Rank::Seventh } else { Rank::Second };
-
-        // 2. Mobility + King Attackers Weight + Outposts + Rook on 7th.
-        let mut mob = 0i32;
-        let mut king_attackers = 0i32;
-        let mut king_attack_units = 0i32;
-        let mut pos_bonus = 0i32;
-
-        for sq in ours & board.knights() {
-            let att = board.attacks_from(sq) & !ours;
-            mob += att.count() as i32 * 4;
-            let kz = att & enemy_kzone;
-            if kz.any() {
-                king_attackers += 1;
-                king_attack_units += 2 * kz.count() as i32;
-            }
-            // Knight outpost on ranks 4-6.
-            let rel_r = u32::from(color.relative_rank(sq.rank()));
-            if (3..=5).contains(&rel_r) {
-                let f = u32::from(sq.file());
-                let mut adj = 0u64;
-                if f > 0 {
-                    adj |= file_bb(f - 1).0;
-                }
-                if f < 7 {
-                    adj |= file_bb(f + 1).0;
-                }
-                let ahead = match color {
-                    Color::White => !0u64 << (8 * (u32::from(sq.rank()) + 1)),
-                    Color::Black => {
-                        let r = u32::from(sq.rank());
-                        if r == 0 { 0 } else { !0u64 >> (8 * (8 - r)) }
-                    }
-                };
-                if (their_pawns & Bitboard(adj & ahead)).is_empty() {
-                    pos_bonus += 16;
-                }
-            }
-        }
-
-        for sq in ours & board.bishops() {
-            let att = board.attacks_from(sq) & !ours;
-            mob += att.count() as i32 * 4;
-            let kz = att & enemy_kzone;
-            if kz.any() {
-                king_attackers += 1;
-                king_attack_units += 2 * kz.count() as i32;
-            }
-        }
-
-        for sq in ours & board.rooks() {
-            let att = board.attacks_from(sq) & !ours;
-            mob += att.count() as i32 * 2;
-            let kz = att & enemy_kzone;
-            if kz.any() {
-                king_attackers += 1;
-                king_attack_units += 3 * kz.count() as i32;
-            }
-            if sq.rank() == seventh {
-                pos_bonus += 20;
-            }
-        }
-
-        for sq in ours & board.queens() {
-            let att = board.attacks_from(sq) & !ours;
-            mob += att.count() as i32;
-            let kz = att & enemy_kzone;
-            if kz.any() {
-                king_attackers += 1;
-                king_attack_units += 5 * kz.count() as i32;
-            }
-        }
-
-        // Quadratic king danger when 2+ pieces attack enemy king zone.
-        let king_danger = if king_attackers >= 2 {
-            (king_attack_units * king_attack_units * 2).min(260)
-        } else {
-            0
-        };
-
-        // 3. Own King Safety: pawn shield + open files near king.
-        let mut shield = 0i32;
-        if let Some(ksq) = board.king_of(color) {
-            let kf = u32::from(ksq.file());
-            let kr = u32::from(ksq.rank());
-            let forward = if color == Color::White {
-                kr.saturating_add(1).min(7)
-            } else {
-                kr.saturating_sub(1)
-            };
-            for df in -1i32..=1 {
-                if let Some(f) = kf.checked_add_signed(df).filter(|&x| x < 8) {
-                    let s = Square::from_coords(File::new(f), Rank::new(forward));
-                    if our_pawns.contains(s) {
-                        shield += 14;
-                    } else if opp_has_queen {
-                        let fm = file_bb(f);
-                        if (our_pawns & fm).is_empty() {
-                            shield -= if (their_pawns & fm).is_empty() { 20 } else { 10 };
-                        }
-                    }
-                }
-            }
-        }
-
-        score += sign * (mob + pos_bonus + king_danger + shield);
-    }
-
-    // 4. Opposite-colored bishops endgame scaling.
-    let wb = board.by_color(Color::White) & board.bishops();
-    let bb = board.by_color(Color::Black) & board.bishops();
-    if wb.count() == 1
-        && bb.count() == 1
-        && (board.rooks() | board.queens() | board.knights()).is_empty()
-    {
-        if let (Some(wsq), Some(bsq)) = (wb.first(), bb.first()) {
-            if wsq.is_light() != bsq.is_light() {
-                score /= 2;
-            }
-        }
-    }
-
-    let tempo = 12;
-    if pos.turn() == Color::White {
-        score + tempo
-    } else {
-        -score + tempo
-    }
-}
-
-/// Public evaluation entry point (without pawn hash reuse).
-pub fn evaluate_pro(pos: &Chess) -> i32 {
-    let mut dummy = [PawnTtEntry::default(); 1];
-    let board = pos.board();
-    let mut score = eval_white(board) + pawn_structure_score(board);
-    let _ = &mut dummy;
-    let tempo = 12;
-    if pos.turn() == Color::White {
-        score += tempo;
-    } else {
-        score = -score + tempo;
-    }
-    score
-}
-
-/// Partial selection sort: moves the highest-scoring item in `[idx..len]` to `idx`.
 #[inline]
-fn pick_best(moves: &mut [Move], scores: &mut [i32], idx: usize) {
+fn eval_fast(b: &FastBoard, pawn_tt: &mut [PawnTtEntry]) -> i32 {
+    let mut mg = [0i32; 2];
+    let mut eg = [0i32; 2];
+    let mut phase = 0i32;
+    let occ = Bitboard(b.occupied());
+
+    for color in 0..2 {
+        let ours = b.by_color[color];
+        let our_pawns = ours & b.by_role[0];
+        let their_pawns = b.by_color[color ^ 1] & b.by_role[0];
+        for role in 0..6 {
+            let mut bb = ours & b.by_role[role];
+            while bb != 0 {
+                let s = bb.trailing_zeros() as usize;
+                bb &= bb - 1;
+                let idx = if color == 0 { s ^ 56 } else { s };
+                mg[color] += MG_VALUE[role] + MG_TABLES[role][idx];
+                eg[color] += EG_VALUE[role] + EG_TABLES[role][idx];
+                phase += PHASE_INC[role];
+
+                if role == 1 {
+                    let mob = (attacks::knight_attacks(Square::new(s as u32)).0 & !ours).count_ones() as i32;
+                    mg[color] += mob * 3;
+                    eg[color] += mob * 3;
+                } else if role == 2 {
+                    let mob = (attacks::bishop_attacks(Square::new(s as u32), occ).0 & !ours).count_ones() as i32;
+                    mg[color] += mob * 3;
+                    eg[color] += mob * 3;
+                } else if role == 3 {
+                    let f = s & 7;
+                    let fm = file_bb(f);
+                    if (fm & our_pawns) == 0 {
+                        if (fm & their_pawns) == 0 {
+                            mg[color] += 25;
+                            eg[color] += 10;
+                        } else {
+                            mg[color] += 12;
+                            eg[color] += 6;
+                        }
+                    }
+                    let seventh = if color == 0 { 6 } else { 1 };
+                    if (s >> 3) == seventh {
+                        mg[color] += 18;
+                        eg[color] += 20;
+                    }
+                }
+            }
+        }
+        if (ours & b.by_role[2]).count_ones() >= 2 {
+            mg[color] += 30;
+            eg[color] += 50;
+        }
+    }
+
+    // Cached pawn structure & passed pawns.
+    let pkey = b.pawn_hash;
+    let pidx = (pkey as usize) & (PAWN_TT_SIZE - 1);
+    let (pmg, peg) = if pawn_tt[pidx].key == pkey && pkey != 0 {
+        (pawn_tt[pidx].mg as i32, pawn_tt[pidx].eg as i32)
+    } else {
+        let (m, e) = eval_pawns(b);
+        pawn_tt[pidx] = PawnTtEntry {
+            key: pkey,
+            mg: m.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            eg: e.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        };
+        (m, e)
+    };
+
+    let mg_score = (mg[0] - mg[1]) + pmg;
+    let eg_score = (eg[0] - eg[1]) + peg;
+    let mg_phase = phase.min(24);
+    let eg_phase = 24 - mg_phase;
+    let white_score = (mg_score * mg_phase + eg_score * eg_phase) / 24;
+    let tempo = 12;
+    if b.turn == 0 {
+        white_score + tempo
+    } else {
+        -white_score + tempo
+    }
+}
+
+/// Partial selection sort: moves highest-scoring item in `[idx..len]` to `idx`.
+#[inline]
+fn pick_best(moves: &mut [FastMove], scores: &mut [i32], idx: usize) {
     let mut best_i = idx;
     let mut best_s = scores[idx];
     for j in (idx + 1)..moves.len() {
@@ -470,8 +493,10 @@ struct Worker {
     countermoves: Box<[[u16; 64]; 64]>,
     eval_stack: [i32; MAX_PLY],
     prev_moves: [u16; MAX_PLY],
-    hashes: Vec<u64>,
-    pv: Vec<Vec<Move>>,
+    pv_table: Box<[[FastMove; MAX_PLY]; MAX_PLY]>,
+    pv_len: [usize; MAX_PLY],
+    hashes: [u64; 1024],
+    hash_len: usize,
     nodes: u64,
     total_nodes: Arc<AtomicU64>,
     start: Instant,
@@ -479,12 +504,11 @@ struct Worker {
     node_limit: Option<u64>,
     stopped: bool,
     lmr: [[u8; 64]; 64],
-    excluded_move: u16,
     root_depth: i32,
 }
 
 impl Worker {
-    fn new(tt: Arc<SharedTt>, total_nodes: Arc<AtomicU64>) -> Self {
+    fn new(tt: Arc<SharedTt>, total_nodes: Arc<AtomicU64>, history: &[u64]) -> Self {
         let mut lmr = [[0u8; 64]; 64];
         for (d, row) in lmr.iter_mut().enumerate().skip(1) {
             for (m, cell) in row.iter_mut().enumerate().skip(1) {
@@ -492,6 +516,9 @@ impl Worker {
                 *cell = r.max(0.0) as u8;
             }
         }
+        let mut hashes = [0u64; 1024];
+        let copy_n = history.len().min(512);
+        hashes[..copy_n].copy_from_slice(&history[history.len() - copy_n..]);
         Worker {
             tt,
             pawn_tt: vec![PawnTtEntry::default(); PAWN_TT_SIZE].into_boxed_slice(),
@@ -503,8 +530,10 @@ impl Worker {
             countermoves: Box::new([[0; 64]; 64]),
             eval_stack: [0; MAX_PLY],
             prev_moves: [0; MAX_PLY],
-            hashes: Vec::with_capacity(512),
-            pv: vec![Vec::new(); MAX_PLY + 1],
+            pv_table: Box::new([[FastMove::default(); MAX_PLY]; MAX_PLY]),
+            pv_len: [0; MAX_PLY],
+            hashes,
+            hash_len: copy_n,
             nodes: 0,
             total_nodes,
             start: Instant::now(),
@@ -512,25 +541,20 @@ impl Worker {
             node_limit: None,
             stopped: false,
             lmr,
-            excluded_move: 0,
             root_depth: 1,
         }
     }
 
     #[inline]
-    fn eval(&mut self, pos: &Chess, pkey: u64) -> i32 {
-        evaluate_pro_inner(pos, &mut self.pawn_tt, pkey)
+    fn eval(&mut self, b: &FastBoard) -> i32 {
+        let raw = eval_fast(b, &mut self.pawn_tt);
+        let idx = ((b.pawn_hash as usize) ^ b.turn) & (CORR_SIZE - 1);
+        (raw + self.pawn_corr[idx] / 16).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
     #[inline]
-    fn correct_eval(&self, raw_eval: i32, pkey: u64, turn: Color) -> i32 {
-        let idx = ((pkey as usize) ^ usize::from(turn == Color::Black)) & (CORR_SIZE - 1);
-        (raw_eval + self.pawn_corr[idx] / 16).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
-    }
-
-    #[inline]
-    fn update_corr(&mut self, pkey: u64, turn: Color, depth: i32, diff: i32) {
-        let idx = ((pkey as usize) ^ usize::from(turn == Color::Black)) & (CORR_SIZE - 1);
+    fn update_corr(&mut self, b: &FastBoard, depth: i32, diff: i32) {
+        let idx = ((b.pawn_hash as usize) ^ b.turn) & (CORR_SIZE - 1);
         let weight = (depth * depth).min(64);
         let scaled = (diff * 16).clamp(-CORR_MAX, CORR_MAX);
         let cur = self.pawn_corr[idx];
@@ -540,8 +564,8 @@ impl Worker {
 
     #[inline]
     fn check_stop(&mut self, stop: &AtomicBool) {
-        if self.nodes & 1023 == 0 {
-            self.total_nodes.fetch_add(1024, Ordering::Relaxed);
+        if self.nodes & 2047 == 0 {
+            self.total_nodes.fetch_add(2048, Ordering::Relaxed);
             if stop.load(Ordering::Relaxed) {
                 self.stopped = true;
             }
@@ -558,8 +582,9 @@ impl Worker {
         }
     }
 
+    #[inline]
     fn is_repetition(&self, key: u64, halfmoves: u32) -> bool {
-        let n = self.hashes.len();
+        let n = self.hash_len;
         if n < 2 {
             return false;
         }
@@ -575,21 +600,19 @@ impl Worker {
     }
 
     #[inline]
-    fn order_score(&self, m: &Move, tt_move: u16, cm: u16, prev1_to: usize, prev2_to: usize, ply: usize) -> i32 {
-        let code = encode(m);
+    fn order_score(&self, b: &FastBoard, m: FastMove, tt_move: u16, cm: u16, p1_to: usize, p2_to: usize, ply: usize) -> i32 {
+        let code = m.code16();
         if code == tt_move {
             return 20_000_000;
         }
-        let to = usize::from(m.to());
-        if let Some(victim) = m.capture() {
-            let att_i = role_index(m.role());
-            let vic_i = role_index(victim);
-            return 2_000_000
-                + PIECE_VALUE[vic_i] * 16
-                - att_i as i32
-                + self.capture_history[att_i][to][vic_i] / 4;
+        let to = m.to();
+        if m.is_capture() {
+            let att_p = b.mailbox[m.from()];
+            let att_i = if att_p < EMPTY { piece_role(att_p) as usize } else { 0 };
+            let vic_i = if m.cap() < EMPTY { piece_role(m.cap()) as usize } else { 0 };
+            return 2_000_000 + PIECE_VALUE[vic_i] * 16 - att_i as i32 + self.capture_history[att_i][to][vic_i] / 4;
         }
-        if m.promotion() == Some(Role::Queen) {
+        if m.promo() == 4 {
             return 1_800_000;
         }
         if ply < MAX_PLY {
@@ -603,8 +626,7 @@ impl Worker {
         if code == cm && cm != 0 {
             return 1_200_000;
         }
-        let from = m.from().map(usize::from).unwrap_or(0);
-        self.history[from][to] + self.cont_history[prev1_to][to] + self.cont_history[prev2_to][to] / 2
+        self.history[m.from()][to] + self.cont_history[p1_to][to] + self.cont_history[p2_to][to] / 2
     }
 
     #[inline]
@@ -614,76 +636,52 @@ impl Worker {
     }
 
     #[inline]
-    fn update_quiet_history(&mut self, from: usize, to: usize, prev1_to: usize, prev2_to: usize, bonus: i32) {
+    fn update_quiet_history(&mut self, from: usize, to: usize, p1_to: usize, p2_to: usize, bonus: i32) {
         Self::gravity_update(&mut self.history[from][to], bonus);
-        Self::gravity_update(&mut self.cont_history[prev1_to][to], bonus);
-        Self::gravity_update(&mut self.cont_history[prev2_to][to], bonus / 2);
+        Self::gravity_update(&mut self.cont_history[p1_to][to], bonus);
+        Self::gravity_update(&mut self.cont_history[p2_to][to], bonus / 2);
     }
 
-    #[inline]
-    fn update_capture_history(&mut self, m: &Move, bonus: i32) {
-        if let Some(victim) = m.capture() {
-            let att_i = role_index(m.role());
-            let vic_i = role_index(victim);
-            let to = usize::from(m.to());
-            Self::gravity_update(&mut self.capture_history[att_i][to][vic_i], bonus);
-        }
-    }
-
-    fn qsearch(&mut self, pos: &Chess, mut alpha: i32, beta: i32, ply: usize, stop: &AtomicBool) -> i32 {
+    fn qsearch(&mut self, b: &mut FastBoard, mut alpha: i32, beta: i32, ply: usize, stop: &AtomicBool) -> i32 {
         self.nodes += 1;
         self.check_stop(stop);
         if self.stopped {
             return 0;
         }
-        let in_check = pos.is_check();
-        let pkey = pawn_hash(pos.board());
+        let in_check = b.in_check(b.turn);
         if ply >= MAX_PLY - 1 {
-            let e = self.eval(pos, pkey);
-            return self.correct_eval(e, pkey, pos.turn());
+            return self.eval(b);
         }
 
-        let mut moves = if in_check {
-            let m = pos.legal_moves();
-            if m.is_empty() {
-                return -MATE + ply as i32;
-            }
-            m
-        } else {
-            let raw = self.eval(pos, pkey);
-            let stand = self.correct_eval(raw, pkey, pos.turn());
+        if !in_check {
+            let stand = self.eval(b);
             if stand >= beta {
                 return stand;
             }
             if stand > alpha {
                 alpha = stand;
             }
-            pos.capture_moves()
-        };
+        }
 
-        let len = moves.len();
+        let mut moves = [FastMove::default(); 256];
+        let len = b.gen_moves(&mut moves, !in_check);
         if len == 0 {
-            return alpha;
+            return if in_check { -MATE + ply as i32 } else { alpha };
         }
         let mut scores = [0i32; 256];
         for i in 0..len {
-            scores[i] = self.order_score(&moves[i], 0, 0, 0, 0, MAX_PLY);
+            scores[i] = self.order_score(b, moves[i], 0, 0, 0, 0, MAX_PLY);
         }
 
         let mut best = if in_check { -INF } else { alpha };
+        let mut legal_any = false;
         for i in 0..len {
             pick_best(&mut moves[..len], &mut scores[..len], i);
-            let m = &moves[i];
-            let mut child = pos.clone();
-            child.play_unchecked(m);
-            if !in_check && m.promotion().is_none() {
-                let cap_val = m.capture().map(|r| PIECE_VALUE[role_index(r)]).unwrap_or(0);
-                let net = cap_val + see_square(child.board(), m.to());
-                if net < -60 {
-                    continue;
-                }
-            }
-            let score = -self.qsearch(&child, -beta, -alpha, ply + 1, stop);
+            let m = moves[i];
+            let Some(undo) = b.make_move(m) else { continue };
+            legal_any = true;
+            let score = -self.qsearch(b, -beta, -alpha, ply + 1, stop);
+            b.unmake_move(m, undo);
             if self.stopped {
                 return 0;
             }
@@ -693,18 +691,19 @@ impl Worker {
             if score > alpha {
                 alpha = score;
                 if alpha >= beta {
-                    self.update_capture_history(m, 512);
                     break;
                 }
             }
         }
+        if in_check && !legal_any {
+            return -MATE + ply as i32;
+        }
         best
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn negamax(
         &mut self,
-        pos: &Chess,
+        b: &mut FastBoard,
         mut depth: i32,
         mut alpha: i32,
         beta: i32,
@@ -712,35 +711,33 @@ impl Worker {
         allow_null: bool,
         stop: &AtomicBool,
     ) -> i32 {
-        self.pv[ply].clear();
-        let key = hash_position(pos);
+        self.pv_len[ply] = 0;
+        let key = b.hash;
         let pv_node = beta - alpha > 1;
 
         if ply > 0 {
-            if pos.halfmoves() >= 100 || pos.is_insufficient_material() {
+            if b.halfmoves >= 100 || b.is_insufficient_material() {
                 return 0;
             }
-            if self.is_repetition(key, pos.halfmoves()) {
+            if self.is_repetition(key, b.halfmoves) {
                 return 0;
             }
             let a = alpha.max(-MATE + ply as i32);
-            let b = beta.min(MATE - ply as i32 - 1);
-            if a >= b {
+            let b_val = beta.min(MATE - ply as i32 - 1);
+            if a >= b_val {
                 return a;
             }
         }
 
-        let in_check = pos.is_check();
+        let in_check = b.in_check(b.turn);
         if in_check && (ply as i32) < self.root_depth * 2 {
             depth += 1;
         }
         if depth <= 0 {
-            return self.qsearch(pos, alpha, beta, ply, stop);
+            return self.qsearch(b, alpha, beta, ply, stop);
         }
-        let pkey = pawn_hash(pos.board());
         if ply >= MAX_PLY - 1 {
-            let e = self.eval(pos, pkey);
-            return self.correct_eval(e, pkey, pos.turn());
+            return self.eval(b);
         }
 
         self.nodes += 1;
@@ -750,39 +747,24 @@ impl Worker {
         }
 
         let mut tt_move = 0u16;
-        let mut tt_score = 0i32;
-        let mut tt_depth = -1i32;
-        let mut tt_flag = 0u8;
-        let is_singular_search = self.excluded_move != 0;
-
-        if !is_singular_search {
-            if let Some((mv, s_raw, d, flag)) = self.tt.probe(key) {
-                tt_move = mv;
-                tt_score = score_from_tt(s_raw, ply);
-                tt_depth = d;
-                tt_flag = flag;
-                if !pv_node && d >= depth && ply > 0 {
-                    match flag {
-                        EXACT => return tt_score,
-                        LOWER if tt_score >= beta => return tt_score,
-                        UPPER if tt_score <= alpha => return tt_score,
-                        _ => {}
-                    }
+        if let Some((mv, s_raw, d, flag)) = self.tt.probe(key) {
+            tt_move = mv;
+            let tt_score = score_from_tt(s_raw, ply);
+            if !pv_node && d >= depth && ply > 0 {
+                match flag {
+                    EXACT => return tt_score,
+                    LOWER if tt_score >= beta => return tt_score,
+                    UPPER if tt_score <= alpha => return tt_score,
+                    _ => {}
                 }
             }
         }
 
-        // Internal Iterative Reduction (IIR).
-        if depth >= 4 && tt_move == 0 && !is_singular_search {
+        if depth >= 4 && tt_move == 0 {
             depth -= 1;
         }
 
-        let raw_eval = if in_check { -INF } else { self.eval(pos, pkey) };
-        let static_eval = if in_check {
-            -INF
-        } else {
-            self.correct_eval(raw_eval, pkey, pos.turn())
-        };
+        let static_eval = if in_check { -INF } else { self.eval(b) };
         self.eval_stack[ply] = static_eval;
         let improving = !in_check
             && if ply >= 2 && self.eval_stack[ply - 2] != -INF {
@@ -793,10 +775,10 @@ impl Worker {
                 false
             };
 
-        if !pv_node && !in_check && ply > 0 && !is_singular_search {
-            // Razoring at depth 1-2.
+        if !pv_node && !in_check && ply > 0 {
+            // Razoring.
             if depth <= 2 && static_eval + 260 * depth < alpha {
-                let q = self.qsearch(pos, alpha, beta, ply, stop);
+                let q = self.qsearch(b, alpha, beta, ply, stop);
                 if q < alpha {
                     return q;
                 }
@@ -806,90 +788,52 @@ impl Worker {
             if depth <= 7 && static_eval - rfp_margin >= beta && beta.abs() < MATE_BOUND {
                 return static_eval;
             }
-            // Null move pruning + Verification search at depth >= 12.
-            let us = pos.turn();
-            let non_pawn = pos.board().by_color(us) & !(pos.board().pawns() | pos.board().kings());
-            if allow_null && depth >= 3 && static_eval >= beta && non_pawn.any() {
-                if let Ok(null_pos) = pos.clone().swap_turn() {
-                    let r = 3 + depth / 4 + i32::from(!improving);
-                    self.hashes.push(key);
-                    self.prev_moves[ply] = 0;
-                    let score = -self.negamax(&null_pos, depth - r, -beta, -beta + 1, ply + 1, false, stop);
-                    self.hashes.pop();
-                    if self.stopped {
-                        return 0;
-                    }
-                    if score >= beta && score < MATE_BOUND {
-                        if depth >= 12 {
-                            let verif = self.negamax(pos, depth - r, beta - 1, beta, ply, false, stop);
-                            if self.stopped {
-                                return 0;
-                            }
-                            if verif >= beta {
-                                return score;
-                            }
-                        } else {
+            // Null move pruning + verification at high depth.
+            let non_pawn = b.by_color[b.turn] & !(b.by_role[0] | b.by_role[5]);
+            if allow_null && depth >= 3 && static_eval >= beta && non_pawn != 0 {
+                let r = 3 + depth / 4 + i32::from(!improving);
+                let u = b.make_null_move();
+                if self.hash_len < 1024 {
+                    self.hashes[self.hash_len] = key;
+                    self.hash_len += 1;
+                }
+                self.prev_moves[ply] = 0;
+                let score = -self.negamax(b, depth - r, -beta, -beta + 1, ply + 1, false, stop);
+                if self.hash_len > 0 {
+                    self.hash_len -= 1;
+                }
+                b.unmake_null_move(u);
+                if self.stopped {
+                    return 0;
+                }
+                if score >= beta && score < MATE_BOUND {
+                    if depth >= 12 {
+                        let verif = self.negamax(b, depth - r, beta - 1, beta, ply, false, stop);
+                        if self.stopped {
+                            return 0;
+                        }
+                        if verif >= beta {
                             return score;
                         }
-                    }
-                }
-            }
-            // ProbCut: prune whole node if a strong capture beats beta + margin at reduced depth.
-            if depth >= 5 && beta.abs() < MATE_BOUND && static_eval + 180 >= beta {
-                let prob_beta = beta + 180;
-                let mut caps = pos.capture_moves();
-                let clen = caps.len();
-                let mut cscores = [0i32; 256];
-                for i in 0..clen {
-                    cscores[i] = self.order_score(&caps[i], tt_move, 0, 0, 0, ply);
-                }
-                for i in 0..clen {
-                    pick_best(&mut caps[..clen], &mut cscores[..clen], i);
-                    let cm = &caps[i];
-                    let mut child = pos.clone();
-                    child.play_unchecked(cm);
-                    let cap_val = cm.capture().map(|r| PIECE_VALUE[role_index(r)]).unwrap_or(0);
-                    if cm.promotion().is_none() && cap_val + see_square(child.board(), cm.to()) < 0 {
-                        continue;
-                    }
-                    self.hashes.push(key);
-                    self.prev_moves[ply] = encode(cm);
-                    let mut s = -self.qsearch(&child, -prob_beta, -prob_beta + 1, ply + 1, stop);
-                    if s >= prob_beta {
-                        s = -self.negamax(&child, depth - 4, -prob_beta, -prob_beta + 1, ply + 1, true, stop);
-                    }
-                    self.hashes.pop();
-                    if self.stopped {
-                        return 0;
-                    }
-                    if s >= prob_beta {
-                        self.tt.store(key, encode(cm), score_to_tt(s, ply), depth - 3, LOWER);
-                        return s;
+                    } else {
+                        return score;
                     }
                 }
             }
         }
 
-        let mut moves = pos.legal_moves();
-        let len = moves.len();
-        if len == 0 {
-            return if in_check { -MATE + ply as i32 } else { 0 };
-        }
-
+        let mut moves = [FastMove::default(); 256];
+        let len = b.gen_moves(&mut moves, false);
         let prev1 = if ply >= 1 { self.prev_moves[ply - 1] } else { 0 };
         let prev2 = if ply >= 2 { self.prev_moves[ply - 2] } else { 0 };
         let p1_from = (prev1 & 63) as usize;
         let p1_to = ((prev1 >> 6) & 63) as usize;
         let p2_to = ((prev2 >> 6) & 63) as usize;
-        let cm = if prev1 != 0 {
-            self.countermoves[p1_from][p1_to]
-        } else {
-            0
-        };
+        let cm = if prev1 != 0 { self.countermoves[p1_from][p1_to] } else { 0 };
 
         let mut scores = [0i32; 256];
         for i in 0..len {
-            scores[i] = self.order_score(&moves[i], tt_move, cm, p1_to, p2_to, ply);
+            scores[i] = self.order_score(b, moves[i], tt_move, cm, p1_to, p2_to, ply);
         }
 
         let orig_alpha = alpha;
@@ -899,88 +843,54 @@ impl Worker {
         let mut quiets_tried = [(0u16, 0u8, 0u8); 64];
         let mut quiets_len = 0usize;
         let mut searched = 0usize;
-        self.hashes.push(key);
+
+        if self.hash_len < 1024 {
+            self.hashes[self.hash_len] = key;
+            self.hash_len += 1;
+        }
 
         for i in 0..len {
             pick_best(&mut moves[..len], &mut scores[..len], i);
-            let m = moves[i].clone();
-            let cur_code = encode(&m);
-            if cur_code == self.excluded_move {
-                continue;
-            }
-            let quiet = m.capture().is_none() && m.promotion().is_none();
-            let from_u = m.from().map(usize::from).unwrap_or(0);
-            let to_u = usize::from(m.to());
+            let m = moves[i];
+            let quiet = !m.is_capture() && !m.is_promo();
+            let cur_code = m.code16();
+            let from_u = m.from();
+            let to_u = m.to();
             let hist_val = if quiet {
                 self.history[from_u][to_u] + self.cont_history[p1_to][to_u]
             } else {
                 0
             };
 
-            let mut child = pos.clone();
-            child.play_unchecked(&m);
-            let gives_check = child.is_check();
+            let Some(undo) = b.make_move(m) else { continue };
+            let gives_check = b.in_check(b.turn);
 
-            if !pv_node && !in_check && !gives_check && best_score > -MATE_BOUND && !is_singular_search {
-                if quiet {
-                    let lmp = if improving {
-                        4 + depth as usize * depth as usize
-                    } else {
-                        2 + depth as usize * depth as usize
-                    };
-                    if depth <= 4 && searched >= lmp {
-                        continue;
-                    }
-                    let fut = if improving { 145 * depth } else { 110 * depth };
-                    if depth <= 3 && static_eval + fut <= alpha {
-                        continue;
-                    }
-                    // Quiet history pruning at shallow depths.
-                    if depth <= 3 && searched >= 3 && hist_val < -2048 * depth {
-                        continue;
-                    }
-                } else if depth <= 4 && m.promotion().is_none() && searched > 0 {
-                    let cap_val = m.capture().map(|r| PIECE_VALUE[role_index(r)]).unwrap_or(0);
-                    let net = cap_val + see_square(child.board(), m.to());
-                    if net < -80 * depth {
-                        continue;
-                    }
+            if !pv_node && !in_check && !gives_check && best_score > -MATE_BOUND && quiet {
+                let lmp = if improving {
+                    4 + depth as usize * depth as usize
+                } else {
+                    2 + depth as usize * depth as usize
+                };
+                if depth <= 4 && searched >= lmp {
+                    b.unmake_move(m, undo);
+                    continue;
                 }
-            }
-
-            // Singular Extension + Multi-Cut for strong TT move.
-            let mut extension = 0i32;
-            if depth >= 8
-                && ply > 0
-                && !is_singular_search
-                && cur_code == tt_move
-                && tt_depth >= depth - 3
-                && tt_flag != UPPER
-                && tt_score.abs() < MATE_BOUND
-            {
-                let s_beta = tt_score - 2 * depth;
-                let prev_excl = self.excluded_move;
-                self.excluded_move = cur_code;
-                let s_score = self.negamax(pos, (depth - 1) / 2, s_beta - 1, s_beta, ply, false, stop);
-                self.excluded_move = prev_excl;
-                if self.stopped {
-                    self.hashes.pop();
-                    return 0;
+                let fut = if improving { 145 * depth } else { 110 * depth };
+                if depth <= 3 && static_eval + fut <= alpha {
+                    b.unmake_move(m, undo);
+                    continue;
                 }
-                if s_score < s_beta {
-                    extension = 1;
-                } else if s_beta >= beta && !pv_node {
-                    // Multi-Cut: another move also beats beta.
-                    self.hashes.pop();
-                    return s_beta;
+                if depth <= 3 && searched >= 3 && hist_val < -2048 * depth {
+                    b.unmake_move(m, undo);
+                    continue;
                 }
             }
 
             self.prev_moves[ply] = cur_code;
-            let new_depth = depth - 1 + extension;
+            let new_depth = depth - 1;
             let score;
             if searched == 0 {
-                score = -self.negamax(&child, new_depth, -beta, -alpha, ply + 1, true, stop);
+                score = -self.negamax(b, new_depth, -beta, -alpha, ply + 1, true, stop);
             } else {
                 let mut r = 0;
                 if depth >= 3 && searched >= 3 && quiet && !in_check && !gives_check {
@@ -1000,18 +910,19 @@ impl Worker {
                     r -= (hist_val / 4096).clamp(-2, 2);
                     r = r.clamp(0, new_depth - 1);
                 }
-                let mut s = -self.negamax(&child, new_depth - r, -alpha - 1, -alpha, ply + 1, true, stop);
+                let mut s = -self.negamax(b, new_depth - r, -alpha - 1, -alpha, ply + 1, true, stop);
                 if s > alpha && r > 0 {
-                    s = -self.negamax(&child, new_depth, -alpha - 1, -alpha, ply + 1, true, stop);
+                    s = -self.negamax(b, new_depth, -alpha - 1, -alpha, ply + 1, true, stop);
                 }
                 if s > alpha && s < beta {
-                    s = -self.negamax(&child, new_depth, -beta, -alpha, ply + 1, true, stop);
+                    s = -self.negamax(b, new_depth, -beta, -alpha, ply + 1, true, stop);
                 }
                 score = s;
             }
+            b.unmake_move(m, undo);
             searched += 1;
             if self.stopped {
-                self.hashes.pop();
+                self.hash_len -= 1;
                 return 0;
             }
 
@@ -1026,12 +937,12 @@ impl Worker {
                 best_was_quiet = quiet;
                 if score > alpha {
                     alpha = score;
-                    let child_pv = std::mem::take(&mut self.pv[ply + 1]);
-                    let line = &mut self.pv[ply];
-                    line.clear();
-                    line.push(m.clone());
-                    line.extend(child_pv.iter().cloned());
-                    self.pv[ply + 1] = child_pv;
+                    self.pv_table[ply][0] = m;
+                    let child_len = self.pv_len[ply + 1].min(MAX_PLY - 1);
+                    for k in 0..child_len {
+                        self.pv_table[ply][k + 1] = self.pv_table[ply + 1][k];
+                    }
+                    self.pv_len[ply] = child_len + 1;
 
                     if alpha >= beta {
                         if quiet {
@@ -1049,40 +960,35 @@ impl Worker {
                                     self.update_quiet_history(qf as usize, qt as usize, p1_to, p2_to, -bonus / 2);
                                 }
                             }
-                        } else {
-                            self.update_capture_history(&m, depth * depth * 16);
                         }
                         break;
                     }
                 }
             }
         }
-        self.hashes.pop();
+        self.hash_len -= 1;
 
         if searched == 0 {
-            return alpha;
+            return if in_check { -MATE + ply as i32 } else { 0 };
         }
 
-        if !is_singular_search {
-            let flag = if best_score >= beta {
-                LOWER
-            } else if best_score > orig_alpha {
-                EXACT
-            } else {
-                UPPER
-            };
-            self.tt.store(key, best_move, score_to_tt(best_score, ply), depth, flag);
+        let flag = if best_score >= beta {
+            LOWER
+        } else if best_score > orig_alpha {
+            EXACT
+        } else {
+            UPPER
+        };
+        self.tt.store(key, best_move, score_to_tt(best_score, ply), depth, flag);
 
-            // Update Pawn Correction History on quiet/non-check reliable nodes.
-            if !in_check
-                && best_was_quiet
-                && best_score.abs() < MATE_BOUND
-                && ((flag == EXACT)
-                    || (flag == LOWER && best_score > static_eval)
-                    || (flag == UPPER && best_score < static_eval))
-            {
-                self.update_corr(pkey, pos.turn(), depth, best_score - static_eval);
-            }
+        if !in_check
+            && best_was_quiet
+            && best_score.abs() < MATE_BOUND
+            && ((flag == EXACT)
+                || (flag == LOWER && best_score > static_eval)
+                || (flag == UPPER && best_score < static_eval))
+        {
+            self.update_corr(b, depth, best_score - static_eval);
         }
         best_score
     }
@@ -1090,58 +996,63 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     fn root(
         &mut self,
-        pos: &Chess,
+        b: &mut FastBoard,
         depth: i32,
         mut alpha: i32,
         mut beta: i32,
-        exclude: &[Move],
-        prev_best: Option<&Move>,
+        exclude: &[u16],
+        prev_best: u16,
         stop: &AtomicBool,
-    ) -> Option<(i32, Vec<Move>)> {
+    ) -> Option<(i32, Vec<FastMove>)> {
         self.root_depth = depth;
-        let key = hash_position(pos);
+        self.pv_len[0] = 0;
+        let key = b.hash;
         let tt_move = self.tt.probe(key).map(|e| e.0).unwrap_or(0);
-        let prev_code = prev_best.map(encode).unwrap_or(0);
-        let mut moves = pos.legal_moves();
-        let len = moves.len();
+        let mut moves = [FastMove::default(); 256];
+        let len = b.gen_moves(&mut moves, false);
         if len == 0 {
             return None;
         }
         let mut scores = [0i32; 256];
         for i in 0..len {
-            let m = &moves[i];
-            if exclude.contains(m) {
+            let m = moves[i];
+            let code = m.code16();
+            if exclude.contains(&code) {
                 scores[i] = i32::MIN;
             } else {
-                let mut s = self.order_score(m, tt_move, 0, 0, 0, 0);
-                if encode(m) == prev_code {
+                let mut s = self.order_score(b, m, tt_move, 0, 0, 0, 0);
+                if code == prev_best && prev_best != 0 {
                     s = 30_000_000;
                 }
                 scores[i] = s;
             }
         }
 
-        let mut best: Option<(i32, Vec<Move>)> = None;
+        let mut best: Option<(i32, Vec<FastMove>)> = None;
         let mut searched = 0usize;
-        self.hashes.push(key);
+        if self.hash_len < 1024 {
+            self.hashes[self.hash_len] = key;
+            self.hash_len += 1;
+        }
+
         for i in 0..len {
             pick_best(&mut moves[..len], &mut scores[..len], i);
             if scores[i] == i32::MIN {
                 break;
             }
-            let m = moves[i].clone();
-            let mut child = pos.clone();
-            child.play_unchecked(&m);
-            self.prev_moves[0] = encode(&m);
+            let m = moves[i];
+            let Some(undo) = b.make_move(m) else { continue };
+            self.prev_moves[0] = m.code16();
             let mut score;
             if searched == 0 {
-                score = -self.negamax(&child, depth - 1, -beta, -alpha, 1, true, stop);
+                score = -self.negamax(b, depth - 1, -beta, -alpha, 1, true, stop);
             } else {
-                score = -self.negamax(&child, depth - 1, -alpha - 1, -alpha, 1, true, stop);
+                score = -self.negamax(b, depth - 1, -alpha - 1, -alpha, 1, true, stop);
                 if score > alpha && !self.stopped {
-                    score = -self.negamax(&child, depth - 1, -beta, -alpha, 1, true, stop);
+                    score = -self.negamax(b, depth - 1, -beta, -alpha, 1, true, stop);
                 }
             }
+            b.unmake_move(m, undo);
             searched += 1;
             if self.stopped {
                 break;
@@ -1149,21 +1060,36 @@ impl Worker {
             if score > alpha || best.is_none() {
                 alpha = alpha.max(score);
                 let mut line = vec![m];
-                line.extend(self.pv[1].iter().cloned());
+                let clen = self.pv_len[1].min(MAX_PLY - 1);
+                for k in 0..clen {
+                    line.push(self.pv_table[1][k]);
+                }
                 best = Some((score, line));
             }
             if alpha >= beta {
                 beta = INF;
             }
         }
-        self.hashes.pop();
+        self.hash_len -= 1;
         if let Some((s, line)) = &best {
             if !self.stopped && exclude.is_empty() {
-                self.tt.store(key, encode(&line[0]), *s, depth, EXACT);
+                self.tt.store(key, line[0].code16(), *s, depth, EXACT);
             }
         }
         best
     }
+}
+
+fn fast_pv_to_shakmaty(pos: &Chess, fms: &[FastMove]) -> Vec<Move> {
+    let mut p = pos.clone();
+    let mut out = Vec::with_capacity(fms.len());
+    let fb = FastBoard::from_shakmaty(&p);
+    for &fm in fms {
+        let Some(m) = fb.to_shakmaty_move(&p, fm) else { break };
+        p.play_unchecked(&m);
+        out.push(m);
+    }
+    out
 }
 
 pub struct ProEngine {
@@ -1224,27 +1150,27 @@ impl Analyzer for ProEngine {
         } else {
             limits.depth.unwrap_or(64).clamp(1, 64)
         };
+        let root_board = FastBoard::from_shakmaty(pos);
 
-        // Launch Lazy SMP helper threads sharing the atomic transposition table.
+        // Launch Lazy SMP helper threads.
         let smp_stop = Arc::new(AtomicBool::new(false));
         let mut helpers = Vec::new();
         for t_idx in 1..self.threads {
             let tt = self.tt.clone();
             let tn = total_nodes.clone();
-            let p = pos.clone();
+            let mut b = root_board.clone();
             let hist = history.to_vec();
             let s_flag = smp_stop.clone();
             let d_ms = if limits.infinite { None } else { limits.movetime_ms };
             let h = std::thread::spawn(move || {
-                let mut w = Worker::new(tt, tn);
+                let mut w = Worker::new(tt, tn, &hist);
                 w.start = start;
                 w.deadline_ms = d_ms;
-                w.hashes = hist;
                 for d in (1 + (t_idx as i32 % 2))..=max_depth as i32 {
                     if s_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    let _ = w.root(&p, d, -INF, INF, &[], None, &s_flag);
+                    let _ = w.root(&mut b, d, -INF, INF, &[], 0, &s_flag);
                     if w.stopped {
                         break;
                     }
@@ -1253,22 +1179,25 @@ impl Analyzer for ProEngine {
             helpers.push(h);
         }
 
-        let mut main = Worker::new(self.tt.clone(), total_nodes.clone());
+        let mut main = Worker::new(self.tt.clone(), total_nodes.clone(), history);
         main.start = start;
         main.deadline_ms = if limits.infinite { None } else { limits.movetime_ms };
         main.node_limit = limits.nodes;
-        main.hashes = history.to_vec();
+        let mut b = root_board;
 
         let mut result: Vec<PvLine> = Vec::new();
+        let mut prev_best_codes: Vec<u16> = Vec::new();
         let mut prev_score = 0i32;
         let mut last_best_code = 0u16;
         let mut stability = 0u32;
 
         for depth in 1..=max_depth {
             let mut iteration: Vec<PvLine> = Vec::new();
-            let mut exclude: Vec<Move> = Vec::new();
+            let mut iter_codes: Vec<u16> = Vec::new();
+            let mut exclude: Vec<u16> = Vec::new();
+
             for k in 0..multipv {
-                let prev = result.get(k).and_then(|l| l.pv.first());
+                let prev = prev_best_codes.get(k).copied().unwrap_or(0);
                 let (mut alpha, mut beta) = if k == 0 && depth >= 5 && prev_score.abs() < MATE_BOUND {
                     (prev_score - 22, prev_score + 22)
                 } else {
@@ -1277,7 +1206,7 @@ impl Analyzer for ProEngine {
                 let mut delta = 22;
                 let mut res_line = None;
                 loop {
-                    let Some((s, line)) = main.root(pos, depth as i32, alpha, beta, &exclude, prev, stop) else {
+                    let Some((s, line)) = main.root(&mut b, depth as i32, alpha, beta, &exclude, prev, stop) else {
                         break;
                     };
                     if main.stopped {
@@ -1296,31 +1225,33 @@ impl Analyzer for ProEngine {
                     res_line = Some((s, line));
                     break;
                 }
-                let Some((s, line)) = res_line else { break };
+                let Some((s, fline)) = res_line else { break };
+                let best_c = fline[0].code16();
                 if k == 0 {
                     prev_score = s;
-                    let code = encode(&line[0]);
-                    if code == last_best_code {
+                    if best_c == last_best_code {
                         stability = stability.saturating_add(1);
                     } else {
-                        last_best_code = code;
+                        last_best_code = best_c;
                         stability = 0;
                     }
                 }
-                exclude.push(line[0].clone());
+                exclude.push(best_c);
+                iter_codes.push(best_c);
+                let smoves = fast_pv_to_shakmaty(pos, &fline);
                 let elapsed = start.elapsed().as_millis() as u64;
                 let reported_nodes = total_nodes.load(Ordering::Relaxed).max(main.nodes);
                 let info = SearchInfo {
                     depth,
                     multipv: k + 1,
                     score: to_score(s),
-                    pv: line.clone(),
+                    pv: smoves.clone(),
                     nodes: reported_nodes,
                     nps: if elapsed > 0 { reported_nodes * 1000 / elapsed } else { 0 },
                     time_ms: elapsed,
                 };
                 on_info(&info);
-                iteration.push(PvLine { score: to_score(s), depth, pv: line });
+                iteration.push(PvLine { score: to_score(s), depth, pv: smoves });
             }
             if main.stopped {
                 for (k, l) in iteration.into_iter().enumerate() {
@@ -1334,6 +1265,7 @@ impl Analyzer for ProEngine {
             }
             iteration.sort_by(|a, b| b.score.to_cp().cmp(&a.score.to_cp()));
             result = iteration;
+            prev_best_codes = iter_codes;
 
             if let Some(first) = result.first() {
                 if let Score::Mate(n) = first.score {
@@ -1369,7 +1301,7 @@ impl Analyzer for ProEngine {
         if result.is_empty() {
             let m = legal[0].clone();
             result.push(PvLine {
-                score: Score::Cp(evaluate_pro(pos)),
+                score: Score::Cp(0),
                 depth: 0,
                 pv: vec![m],
             });
