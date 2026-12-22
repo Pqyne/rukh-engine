@@ -2,6 +2,7 @@ pub mod board;
 pub mod eval;
 pub mod lite;
 pub mod nnue;
+pub mod nnue_eval;
 pub mod pro;
 pub mod see;
 

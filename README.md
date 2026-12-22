@@ -24,6 +24,21 @@ The compiled binary is written to `target/release/rukh-engine` (`rukh-engine.exe
 cargo test
 ```
 
+## NNUE evaluation (`rukh-nnue`)
+`rukh-engine` integrates [`rukh-nnue`](https://github.com/Pqyne/rukh-nnue) via `src/nnue_eval.rs`:
+- `NnueEvaluator::load("rukh.nnue")` loads trained NNUE weights.
+- `eval_with_fallback(&pos, maybe_net)` evaluates with NNUE when loaded and falls back to classic PeSTO evaluation otherwise.
+
+## Measuring Elo
+No calibrated Elo rating is published yet because `cutechess-cli` / `fastchess` and a reference engine are not run in CI. To measure Elo locally:
+```bash
+cutechess-cli \
+  -engine name=Rukh cmd=./target/release/rukh-engine \
+  -engine name=Stockfish cmd=stockfish option.UCI_LimitStrength=true option.UCI_Elo=2000 \
+  -each proto=uci tc=10+0.1 \
+  -games 100 -repeat -concurrency 4
+```
+
 ## Benchmark sample
 Measured on Windows 11 (`release` build, `position startpos`, `go depth 6`):
 ```text

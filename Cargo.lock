@@ -66,6 +66,15 @@ dependencies = [
 name = "rukh-engine"
 version = "0.1.0"
 dependencies = [
+ "rukh-nnue",
+ "shakmaty",
+]
+
+[[package]]
+name = "rukh-nnue"
+version = "0.1.0"
+source = "git+https://github.com/Pqyne/rukh-nnue.git?rev=5bc8304#5bc830452c7c9928b78ed89b2afa6befdefb6063"
+dependencies = [
  "shakmaty",
 ]
 

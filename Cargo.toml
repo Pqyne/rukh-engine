@@ -8,6 +8,7 @@ repository = "https://github.com/Pqyne/rukh-engine"
 
 [dependencies]
 shakmaty = "0.27"
+rukh-nnue = { git = "https://github.com/Pqyne/rukh-nnue.git", rev = "5bc8304" }
 
 [profile.release]
 opt-level = 3
